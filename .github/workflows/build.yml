@@ -19,10 +19,11 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsHomes
-          version: 1.1.0
+          version: 1.2.0
           main: com.strudsen.homes.StrudsHomes
           api-version: '1.21'
-          description: Geyser/Bedrock-compatible Homes GUI with /home, /homes, /sethome, and no-chat Anvil icon search & rename
+          description: Geyser/Bedrock-compatible paginated Homes GUI with MEDIA (40), #1 BALTOP (80), and OWNER (100) limits
+          softdepend: [StrudsRanks, DonutEconomy, StrudSMPCore]
           commands:
             home:
               description: Open your Homes GUI or teleport directly to a home
@@ -36,6 +37,21 @@ jobs:
               usage: /delhome <name>
           EOF
 
+          cat << 'EOF' > src/main/resources/config.yml
+          default-max-homes: 10
+          baltop-1-max-homes: 80
+          rank-limits:
+            DEFAULT: 10
+            MEMBER: 10
+            VIP: 15
+            MVP: 25
+            MEDIA: 40
+            BALTOP: 80
+            MOD: 40
+            ADMIN: 60
+            OWNER: 100
+          EOF
+
           cat << 'EOF' > pom.xml
           <project xmlns="http://maven.apache.org/POM/4.0.0"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -43,7 +59,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsHomes</artifactId>
-              <version>1.1.0</version>
+              <version>1.2.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -82,7 +98,6 @@ jobs:
           import net.kyori.adventure.text.Component;
           import net.kyori.adventure.text.format.NamedTextColor;
           import net.kyori.adventure.text.format.TextDecoration;
-          import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
           import org.bukkit.Bukkit;
           import org.bukkit.Location;
           import org.bukkit.Material;
@@ -97,6 +112,7 @@ jobs:
           import org.bukkit.configuration.file.YamlConfiguration;
           import org.bukkit.entity.Player;
           import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
           import org.bukkit.event.inventory.InventoryClickEvent;
           import org.bukkit.event.inventory.InventoryCloseEvent;
@@ -110,21 +126,24 @@ jobs:
           import org.bukkit.inventory.MenuType;
           import org.bukkit.inventory.meta.ItemMeta;
           import org.bukkit.inventory.view.AnvilView;
+          import org.bukkit.permissions.PermissionAttachmentInfo;
           import org.bukkit.persistence.PersistentDataContainer;
           import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
           import org.jetbrains.annotations.NotNull;
 
           import java.io.File;
           import java.io.IOException;
+          import java.lang.reflect.Method;
           import java.util.*;
 
           public class StrudsHomes extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
-              private static final int MAX_HOMES = 10;
               private static final String MAIN_GUI_TITLE = "Your Homes";
               private static final String EDIT_GUI_TITLE = "Manage Home";
               private static final String ICON_GUI_TITLE = "Select Home Icon";
+              private static final int HOMES_PER_PAGE = 36;
 
               private File file;
               private YamlConfiguration config;
@@ -134,6 +153,7 @@ jobs:
 
               private NamespacedKey actionKey;
               private NamespacedKey homeIdKey;
+              private NamespacedKey dummyAnvilKey;
 
               private enum AnvilMode { SETHOME, RENAME, ICON_SEARCH }
 
@@ -141,15 +161,19 @@ jobs:
               private record IconSearchState(UUID homeId, String query) {}
 
               private static final class HomesHolder implements InventoryHolder {
+                  final int page;
                   Inventory inv;
+                  HomesHolder(int page) { this.page = page; }
                   @Override
                   public Inventory getInventory() { return inv; }
               }
 
               @Override
               public void onEnable() {
+                  saveDefaultConfig();
                   this.actionKey = new NamespacedKey(this, "gui_action");
                   this.homeIdKey = new NamespacedKey(this, "home_id");
+                  this.dummyAnvilKey = new NamespacedKey(this, "anvil_dummy_item");
                   this.file = new File(getDataFolder(), "homes.yml");
                   loadAll();
 
@@ -160,12 +184,120 @@ jobs:
                       }
                   }
                   getServer().getPluginManager().registerEvents(this, this);
-                  getLogger().info("StrudsHomes v1.1.0 enabled! Bedrock-friendly GUIs & Anvil search active.");
+                  getLogger().info("StrudsHomes v1.2.0 enabled! MEDIA (40), #1 BALTOP (80), and OWNER (100) active.");
               }
 
               @Override
               public void onDisable() {
                   saveAll();
+              }
+
+              // ==================== RANK + #1 BALTOP HOME LIMIT ====================
+
+              private int getMaxHomes(Player player) {
+                  UUID uuid = player.getUniqueId();
+                  int bestLimit = getConfig().getInt("default-max-homes", 10);
+
+                  // 1. Check StrudsRanks
+                  Plugin ranks = Bukkit.getPluginManager().getPlugin("StrudsRanks");
+                  if (ranks != null) {
+                      for (String methodName : List.of("getMaxHomes", "getHomeLimit", "getHomesLimit")) {
+                          try {
+                              Method m = ranks.getClass().getMethod(methodName, UUID.class);
+                              Object res = m.invoke(ranks, uuid);
+                              if (res instanceof Number n && n.intValue() > 0) {
+                                  bestLimit = Math.max(bestLimit, n.intValue());
+                              }
+                          } catch (Exception ignored) {}
+                      }
+
+                      String rankName = getPlayerRankName(ranks, uuid);
+                      if (rankName != null && !rankName.isBlank()) {
+                          ConfigurationSection sec = getConfig().getConfigurationSection("rank-limits");
+                          if (sec != null) {
+                              for (String key : sec.getKeys(false)) {
+                                  if (key.equalsIgnoreCase(rankName.trim())) {
+                                      bestLimit = Math.max(bestLimit, sec.getInt(key, bestLimit));
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  // 2. Check if player is currently #1 on DonutEconomy Baltop -> 80 homes
+                  if (isBaltopFirst(uuid)) {
+                      bestLimit = Math.max(bestLimit, getConfig().getInt("baltop-1-max-homes", 80));
+                  }
+
+                  // 3. Check permission nodes
+                  for (PermissionAttachmentInfo info : player.getEffectivePermissions()) {
+                      if (!info.getValue()) continue;
+                      String perm = info.getPermission().toLowerCase(Locale.ROOT);
+                      if (perm.startsWith("strudshomes.limit.") || perm.startsWith("strudsmp.homes.")) {
+                          String numStr = perm.substring(perm.lastIndexOf('.') + 1);
+                          try {
+                              int val = Integer.parseInt(numStr);
+                              if (val > bestLimit) bestLimit = val;
+                          } catch (NumberFormatException ignored) {}
+                      }
+                  }
+
+                  if (player.isOp()) {
+                      bestLimit = Math.max(bestLimit, 100);
+                  }
+
+                  bestLimit = Math.max(bestLimit, getHomes(uuid).size());
+                  return Math.max(1, bestLimit);
+              }
+
+              private boolean isBaltopFirst(UUID uuid) {
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  if (eco == null) return false;
+
+                  try {
+                      Method m = eco.getClass().getMethod("getBaltopFirst");
+                      Object res = m.invoke(eco);
+                      if (res instanceof UUID topId) return topId.equals(uuid);
+                  } catch (Exception ignored) {}
+
+                  File balFile = new File(eco.getDataFolder(), "balances.yml");
+                  if (!balFile.exists()) return false;
+                  YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
+
+                  UUID richest = null;
+                  long highestBal = -1L;
+                  for (String key : yml.getKeys(false)) {
+                      try {
+                          UUID id = UUID.fromString(key);
+                          long bal = yml.getLong(key, 0L);
+                          if (bal > highestBal) {
+                              highestBal = bal;
+                              richest = id;
+                          }
+                      } catch (Exception ignored) {}
+                  }
+                  return richest != null && richest.equals(uuid) && highestBal > 0L;
+              }
+
+              private String getPlayerRankName(Plugin ranks, UUID uuid) {
+                  for (String methodName : List.of("getRank", "getPlayerRank", "getRankName")) {
+                      try {
+                          Method m = ranks.getClass().getMethod(methodName, UUID.class);
+                          Object res = m.invoke(ranks, uuid);
+                          if (res != null) return res.toString();
+                      } catch (Exception ignored) {}
+                  }
+                  for (String fileName : List.of("playerdata.yml", "ranks.yml", "data.yml")) {
+                      File f = new File(ranks.getDataFolder(), fileName);
+                      if (f.exists()) {
+                          YamlConfiguration yml = YamlConfiguration.loadConfiguration(f);
+                          String direct = yml.getString(uuid.toString());
+                          if (direct != null && !direct.isBlank()) return direct;
+                          String nested = yml.getString(uuid + ".rank");
+                          if (nested != null && !nested.isBlank()) return nested;
+                      }
+                  }
+                  return null;
               }
 
               // ==================== COMMANDS (/home, /homes, /sethome, /delhome) ====================
@@ -209,9 +341,8 @@ jobs:
                       return true;
                   }
 
-                  // /home or /homes
                   if (args.length == 0) {
-                      openMainGUI(player);
+                      openMainGUI(player, 0);
                       return true;
                   }
 
@@ -219,7 +350,7 @@ jobs:
                   HomeData match = findHomeByName(player.getUniqueId(), targetName);
                   if (match == null) {
                       player.sendMessage(Component.text("Home '" + targetName + "' not found! Opening your Homes menu...", NamedTextColor.YELLOW));
-                      openMainGUI(player);
+                      openMainGUI(player, 0);
                       return true;
                   }
 
@@ -251,6 +382,7 @@ jobs:
                   }
 
                   List<HomeData> homes = getHomes(player.getUniqueId());
+                  int maxHomes = getMaxHomes(player);
                   HomeData existing = findHomeByName(player.getUniqueId(), clean);
 
                   if (existing != null) {
@@ -270,8 +402,8 @@ jobs:
                       return;
                   }
 
-                  if (homes.size() >= MAX_HOMES) {
-                      player.sendMessage(Component.text("You have reached the " + MAX_HOMES + "-home limit! Delete a home in /homes first.", NamedTextColor.RED));
+                  if (homes.size() >= maxHomes) {
+                      player.sendMessage(Component.text("You have reached your rank limit of " + maxHomes + " homes! Delete a home in /homes first.", NamedTextColor.RED));
                       return;
                   }
 
@@ -281,23 +413,34 @@ jobs:
                   player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1.3f);
                   player.sendMessage(Component.text("Home ", NamedTextColor.GREEN)
                           .append(Component.text(created.name, NamedTextColor.GOLD, TextDecoration.BOLD))
-                          .append(Component.text(" set! Use /home " + created.name + " or click it in /homes.", NamedTextColor.GREEN)));
+                          .append(Component.text(" set (" + homes.size() + "/" + maxHomes + ")! Use /home " + created.name + " or click it in /homes.", NamedTextColor.GREEN)));
                   if (openManageAfter) openEditGUI(player, created);
               }
 
-              // ==================== MAIN HOMES GUI (100% BEDROCK LEFT-CLICK FRIENDLY) ====================
+              // ==================== PAGINATED MAIN HOMES GUI (SUPPORTS UP TO 100 HOMES) ====================
 
-              private void openMainGUI(Player player) {
+              private void openMainGUI(Player player, int page) {
                   List<HomeData> homes = getHomes(player.getUniqueId());
-                  HomesHolder holder = new HomesHolder();
-                  Inventory inv = Bukkit.createInventory(holder, 27, Component.text(MAIN_GUI_TITLE + " (" + homes.size() + "/" + MAX_HOMES + ")"));
+                  int maxHomes = getMaxHomes(player);
+
+                  int maxPages = Math.max(1, (int) Math.ceil((double) Math.max(homes.size(), 1) / HOMES_PER_PAGE));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  String title = (maxPages > 1)
+                          ? MAIN_GUI_TITLE + " (" + homes.size() + "/" + maxHomes + ") [" + (safePage + 1) + "/" + maxPages + "]"
+                          : MAIN_GUI_TITLE + " (" + homes.size() + "/" + maxHomes + ")";
+
+                  HomesHolder holder = new HomesHolder(safePage);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text(title));
                   holder.inv = inv;
 
+                  // Bottom navigation bar filler (slots 45..53)
                   ItemStack filler = createItem(Material.GRAY_STAINED_GLASS_PANE, " ", List.of(), null, null);
-                  for (int i = 0; i < 27; i++) inv.setItem(i, filler);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
 
-                  int[] homeSlots = {10, 11, 12, 13, 14, 15, 16, 19, 20, 21};
-                  for (int i = 0; i < homes.size(); i++) {
+                  int start = safePage * HOMES_PER_PAGE;
+                  int end = Math.min(start + HOMES_PER_PAGE, homes.size());
+                  for (int i = start; i < end; i++) {
                       HomeData home = homes.get(i);
                       List<Component> lore = List.of(
                               Component.text("World: ", NamedTextColor.GRAY).append(Component.text(home.worldName, NamedTextColor.WHITE)),
@@ -306,63 +449,71 @@ jobs:
                               Component.text("Tap / Click to manage:", NamedTextColor.YELLOW),
                               Component.text("• Teleport, Rename, Icon, or Delete", NamedTextColor.AQUA)
                       );
-                      inv.setItem(homeSlots[i], createItem(home.icon, home.name, lore, "HOME_ITEM", home.id.toString()));
+                      inv.setItem(i - start, createItem(home.icon, home.name, lore, "HOME_ITEM", home.id.toString()));
                   }
 
-                  if (homes.size() < MAX_HOMES) {
+                  if (safePage > 0) {
+                      inv.setItem(45, createItem(Material.ARROW, "Previous Page",
+                              List.of(Component.text("Page " + safePage + " of " + maxPages, NamedTextColor.GRAY)),
+                              "HOMES_PAGE_" + (safePage - 1), null));
+                  }
+
+                  if (homes.size() < maxHomes) {
                       List<Component> newLore = List.of(
                               Component.text("Sets a home right where you stand.", NamedTextColor.GRAY),
                               Component.text("Tip: You can also use /sethome <name>", NamedTextColor.YELLOW),
                               Component.empty(),
-                              Component.text("Remaining slots: " + (MAX_HOMES - homes.size()), NamedTextColor.GREEN)
+                              Component.text("Remaining slots: " + (maxHomes - homes.size()) + " / " + maxHomes, NamedTextColor.GREEN)
                       );
-                      inv.setItem(24, createItem(Material.EMERALD_BLOCK, "+ New Home", newLore, "NEW_HOME", null));
+                      inv.setItem(49, createItem(Material.EMERALD_BLOCK, "+ New Home", newLore, "NEW_HOME", null));
                   } else {
                       List<Component> fullLore = List.of(
-                              Component.text("You have reached the 10-home limit.", NamedTextColor.RED),
+                              Component.text("You have reached your " + maxHomes + "-home limit.", NamedTextColor.RED),
                               Component.text("Click any home to delete one.", NamedTextColor.GRAY)
                       );
-                      inv.setItem(24, createItem(Material.BARRIER, "Home Limit Reached (10/10)", fullLore, "NONE", null));
+                      inv.setItem(49, createItem(Material.BARRIER, "Home Limit Reached (" + homes.size() + "/" + maxHomes + ")", fullLore, "NONE", null));
                   }
+
+                  if (safePage < maxPages - 1) {
+                      inv.setItem(53, createItem(Material.ARROW, "Next Page",
+                              List.of(Component.text("Page " + (safePage + 2) + " of " + maxPages, NamedTextColor.GRAY)),
+                              "HOMES_PAGE_" + (safePage + 1), null));
+                  }
+
                   player.openInventory(inv);
               }
 
-              // ==================== HOME ACTION MENU (TELEPORT / RENAME / ICON / DELETE) ====================
+              // ==================== HOME ACTION MENU ====================
 
               private void openEditGUI(Player player, HomeData home) {
-                  HomesHolder holder = new HomesHolder();
+                  HomesHolder holder = new HomesHolder(0);
                   Inventory inv = Bukkit.createInventory(holder, 27, Component.text(EDIT_GUI_TITLE + ": " + home.name));
                   holder.inv = inv;
 
                   ItemStack filler = createItem(Material.BLACK_STAINED_GLASS_PANE, " ", List.of(), null, null);
                   for (int i = 0; i < 27; i++) inv.setItem(i, filler);
 
-                  // Slot 10: Teleport
                   inv.setItem(10, createItem(Material.ENDER_PEARL, "Teleport",
                           List.of(
                                   Component.text("Warp to " + home.name + " now", NamedTextColor.GREEN),
                                   Component.text(String.format("(%s: %.0f, %.0f, %.0f)", home.worldName, home.x, home.y, home.z), NamedTextColor.GRAY)
                           ), "TELEPORT_HOME", home.id.toString()));
 
-                  // Slot 12: Rename (opens Anvil input — no chat required)
                   inv.setItem(12, createItem(Material.NAME_TAG, "Rename",
                           List.of(
                                   Component.text("Current: ", NamedTextColor.GRAY).append(Component.text(home.name, NamedTextColor.GOLD)),
                                   Component.text("Click to type a new name", NamedTextColor.YELLOW)
                           ), "RENAME_HOME", home.id.toString()));
 
-                  // Slot 14: Change Icon (opens 54-slot Icon Picker with Sign Search)
                   inv.setItem(14, createItem(home.icon, "Change Icon",
                           List.of(
                                   Component.text("Current: ", NamedTextColor.GRAY).append(Component.text(formatMaterialName(home.icon), NamedTextColor.AQUA)),
                                   Component.text("Click to browse or search icons", NamedTextColor.GREEN)
                           ), "OPEN_ICON_PICKER", home.id.toString()));
 
-                  // Slot 16: Delete
                   inv.setItem(16, createItem(Material.RED_WOOL, "Delete",
                           List.of(Component.text("Permanently delete this home", NamedTextColor.RED)), "DELETE_HOME", home.id.toString()));
 
-                  // Slot 22: Back
                   inv.setItem(22, createItem(Material.ARROW, "Back to Homes",
                           List.of(Component.text("Return to your home list", NamedTextColor.GRAY)), "BACK_MAIN", null));
 
@@ -395,7 +546,7 @@ jobs:
                           ? ICON_GUI_TITLE + " (" + (safePage + 1) + "/" + maxPages + ")"
                           : "Icons: \"" + filter + "\" (" + (safePage + 1) + "/" + maxPages + ")";
 
-                  HomesHolder holder = new HomesHolder();
+                  HomesHolder holder = new HomesHolder(safePage);
                   Inventory inv = Bukkit.createInventory(holder, 54, Component.text(title));
                   holder.inv = inv;
 
@@ -418,19 +569,16 @@ jobs:
                   ItemStack filler = createItem(Material.GRAY_STAINED_GLASS_PANE, " ", List.of(), null, null);
                   for (int i = 45; i < 54; i++) inv.setItem(i, filler);
 
-                  // Slot 45: Previous Page
                   if (safePage > 0) {
                       inv.setItem(45, createItem(Material.ARROW, "Previous Page",
                               List.of(Component.text("Page " + safePage + " of " + maxPages, NamedTextColor.GRAY)),
                               "ICON_PAGE_" + (safePage - 1), home.id.toString()));
                   }
 
-                  // Slot 49: Barrier -> Back to Customize Home
                   inv.setItem(49, createItem(Material.BARRIER, "Back to Manage Home",
                           List.of(Component.text("Return without changing icon", NamedTextColor.GRAY)),
                           "OPEN_EDIT", home.id.toString()));
 
-                  // Slot 50: Oak Sign right next to the Barrier -> Search Icons (Anvil input — no chat)
                   List<Component> signLore = new ArrayList<>();
                   signLore.add(Component.text("Click to type an item name to search", NamedTextColor.YELLOW));
                   signLore.add(Component.text("(e.g. sword, diamond, bed, spawner)", NamedTextColor.GRAY));
@@ -444,7 +592,6 @@ jobs:
                   }
                   inv.setItem(50, createItem(Material.OAK_SIGN, "Search Icons", signLore, "SEARCH_ICONS", home.id.toString()));
 
-                  // Slot 53: Next Page
                   if (safePage < maxPages - 1) {
                       inv.setItem(53, createItem(Material.ARROW, "Next Page",
                               List.of(Component.text("Page " + (safePage + 2) + " of " + maxPages, NamedTextColor.GRAY)),
@@ -454,25 +601,50 @@ jobs:
                   player.openInventory(inv);
               }
 
-              // ==================== NATIVE ANVIL TEXT INPUT (BEDROCK + JAVA, NO CHAT) ====================
+              // ==================== NATIVE ANVIL TEXT INPUT (ZERO ITEM LEAK) ====================
 
               private void openAnvilInput(Player player, AnvilMode mode, UUID homeId, String title, String initialText) {
                   anvilSessions.put(player.getUniqueId(), new AnvilSession(mode, homeId, initialText));
 
                   AnvilView view = MenuType.ANVIL.create(player, Component.text(title));
-                  ItemStack paper = new ItemStack(Material.NAME_TAG);
-                  ItemMeta meta = paper.getItemMeta();
+                  ItemStack tag = new ItemStack(Material.NAME_TAG);
+                  ItemMeta meta = tag.getItemMeta();
                   if (meta != null) {
                       meta.displayName(Component.text(initialText, NamedTextColor.WHITE).decoration(TextDecoration.ITALIC, false));
                       meta.lore(List.of(
                               Component.text("Type in the box above, then", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
                               Component.text("click the output item on the right!", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)
                       ));
-                      paper.setItemMeta(meta);
+                      meta.getPersistentDataContainer().set(dummyAnvilKey, PersistentDataType.BYTE, (byte) 1);
+                      tag.setItemMeta(meta);
                   }
-                  view.setItem(0, paper);
+                  view.setItem(0, tag);
                   view.setRepairCost(0);
                   player.openInventory(view);
+              }
+
+              private void wipeAnvilSlots(AnvilView view) {
+                  view.setItem(0, null);
+                  view.setItem(1, null);
+                  view.setItem(2, null);
+              }
+
+              private void scrubDummyAnvilItems(Player player) {
+                  Inventory inv = player.getInventory();
+                  for (int i = 0; i < inv.getSize(); i++) {
+                      ItemStack item = inv.getItem(i);
+                      if (isDummyAnvilItem(item)) {
+                          inv.setItem(i, null);
+                      }
+                  }
+                  if (isDummyAnvilItem(player.getItemOnCursor())) {
+                      player.setItemOnCursor(null);
+                  }
+              }
+
+              private boolean isDummyAnvilItem(ItemStack item) {
+                  if (item == null || item.getType().isAir() || !item.hasItemMeta()) return false;
+                  return item.getItemMeta().getPersistentDataContainer().has(dummyAnvilKey, PersistentDataType.BYTE);
               }
 
               @EventHandler
@@ -505,18 +677,20 @@ jobs:
                   if (meta != null) {
                       meta.displayName(Component.text(displayLabel, NamedTextColor.GREEN, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
                       meta.lore(List.of(Component.text("Click to confirm!", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)));
+                      meta.getPersistentDataContainer().set(dummyAnvilKey, PersistentDataType.BYTE, (byte) 1);
                       result.setItemMeta(meta);
                   }
                   event.setResult(result);
               }
 
-              @EventHandler
+              @EventHandler(priority = EventPriority.HIGHEST)
               public void onInventoryClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
 
-                  // Handle Anvil input confirmation (works cleanly on Geyser Bedrock + Java)
                   if (event.getView() instanceof AnvilView anvilView && anvilSessions.containsKey(player.getUniqueId())) {
                       event.setCancelled(true);
+                      player.setItemOnCursor(null);
+
                       if (event.getRawSlot() != 2) return;
 
                       AnvilSession session = anvilSessions.remove(player.getUniqueId());
@@ -524,8 +698,12 @@ jobs:
                       if (typed == null || typed.isBlank()) typed = session.latestText;
                       final String finalInput = (typed == null) ? "" : typed.trim();
 
+                      wipeAnvilSlots(anvilView);
+                      scrubDummyAnvilItems(player);
+
                       player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.3f);
                       Bukkit.getScheduler().runTask(this, () -> {
+                          scrubDummyAnvilItems(player);
                           switch (session.mode) {
                               case SETHOME -> {
                                   player.closeInventory();
@@ -534,7 +712,7 @@ jobs:
                               case RENAME -> {
                                   HomeData home = getHomeById(player.getUniqueId(), session.homeId);
                                   if (home == null) {
-                                      openMainGUI(player);
+                                      openMainGUI(player, 0);
                                       return;
                                   }
                                   String clean = sanitizeName(finalInput);
@@ -551,7 +729,7 @@ jobs:
                               case ICON_SEARCH -> {
                                   HomeData home = getHomeById(player.getUniqueId(), session.homeId);
                                   if (home == null) {
-                                      openMainGUI(player);
+                                      openMainGUI(player, 0);
                                       return;
                                   }
                                   openIconPickerGUI(player, home, 0, finalInput);
@@ -580,7 +758,6 @@ jobs:
                   switch (action) {
                       case "NEW_HOME" -> openAnvilInput(player, AnvilMode.SETHOME, null, "New Home Name", "Base");
                       case "HOME_ITEM" -> {
-                          // Single left-click opens the 4-option Manage Home GUI (Teleport / Rename / Change Icon / Delete)
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
                           if (home != null) openEditGUI(player, home);
                       }
@@ -626,15 +803,18 @@ jobs:
                                       .append(Component.text(deletedName, NamedTextColor.GOLD, TextDecoration.BOLD))
                                       .append(Component.text(".", NamedTextColor.RED)));
                           }
-                          openMainGUI(player);
+                          openMainGUI(player, 0);
                       }
-                      case "BACK_MAIN" -> openMainGUI(player);
+                      case "BACK_MAIN" -> openMainGUI(player, 0);
                       case "OPEN_EDIT" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
                           if (home != null) openEditGUI(player, home);
                       }
                       default -> {
-                          if (action.startsWith("ICON_PAGE_") && homeId != null) {
+                          if (action.startsWith("HOMES_PAGE_")) {
+                              int page = Integer.parseInt(action.substring("HOMES_PAGE_".length()));
+                              openMainGUI(player, page);
+                          } else if (action.startsWith("ICON_PAGE_") && homeId != null) {
                               int page = Integer.parseInt(action.substring("ICON_PAGE_".length()));
                               HomeData home = getHomeById(player.getUniqueId(), homeId);
                               IconSearchState st = iconSearchStates.get(player.getUniqueId());
@@ -655,11 +835,15 @@ jobs:
                   }
               }
 
-              @EventHandler
+              @EventHandler(priority = EventPriority.HIGHEST)
               public void onInventoryClose(InventoryCloseEvent event) {
-                  UUID id = event.getPlayer().getUniqueId();
-                  if (event.getView() instanceof AnvilView) {
+                  if (!(event.getPlayer() instanceof Player player)) return;
+                  UUID id = player.getUniqueId();
+                  if (event.getView() instanceof AnvilView anvilView) {
                       anvilSessions.remove(id);
+                      wipeAnvilSlots(anvilView);
+                      scrubDummyAnvilItems(player);
+                      Bukkit.getScheduler().runTask(this, () -> scrubDummyAnvilItems(player));
                   }
               }
 
@@ -668,6 +852,7 @@ jobs:
                   UUID id = event.getPlayer().getUniqueId();
                   anvilSessions.remove(id);
                   iconSearchStates.remove(id);
+                  scrubDummyAnvilItems(event.getPlayer());
               }
 
               // ==================== HELPERS & EXISTING HOMES.YML PERSISTENCE ====================
@@ -826,5 +1011,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsHomes-1.1.0
-          path: target/StrudsHomes-1.1.0.jar
+          name: StrudsHomes-1.2.0
+          path: target/StrudsHomes-1.2.0.jar
