@@ -444,7 +444,6 @@ jobs:
                       HomeData home = homes.get(i);
                       List<Component> lore = List.of(
                               Component.text("World: ", NamedTextColor.GRAY).append(Component.text(home.worldName, NamedTextColor.WHITE)),
-                              Component.text(String.format("XYZ: %.0f, %.0f, %.0f", home.x, home.y, home.z), NamedTextColor.GRAY),
                               Component.empty(),
                               Component.text("Tap / Click to manage:", NamedTextColor.YELLOW),
                               Component.text("• Teleport, Rename, Icon, or Delete", NamedTextColor.AQUA)
@@ -495,8 +494,7 @@ jobs:
 
                   inv.setItem(10, createItem(Material.ENDER_PEARL, "Teleport",
                           List.of(
-                                  Component.text("Warp to " + home.name + " now", NamedTextColor.GREEN),
-                                  Component.text(String.format("(%s: %.0f, %.0f, %.0f)", home.worldName, home.x, home.y, home.z), NamedTextColor.GRAY)
+                                  Component.text("Warp to " + home.name + " now", NamedTextColor.GREEN)
                           ), "TELEPORT_HOME", home.id.toString()));
 
                   inv.setItem(12, createItem(Material.NAME_TAG, "Rename",
