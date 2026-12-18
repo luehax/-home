@@ -19,11 +19,11 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsHomes
-          version: 1.2.0
+          version: 1.2.1
           main: com.strudsen.homes.StrudsHomes
           api-version: '1.21'
           description: Geyser/Bedrock-compatible paginated Homes GUI with MEDIA (40), #1 BALTOP (80), and OWNER (100) limits
-          softdepend: [StrudsRanks, DonutEconomy, StrudSMPCore]
+          softdepend: [StrudsRanks, StrudEconomy, DonutEconomy, StrudSMPCore, floodgate, Geyser-Spigot]
           commands:
             home:
               description: Open your Homes GUI or teleport directly to a home
@@ -59,7 +59,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsHomes</artifactId>
-              <version>1.2.0</version>
+              <version>1.2.1</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -76,7 +76,7 @@ jobs:
                   <dependency>
                       <groupId>io.papermc.paper</groupId>
                       <artifactId>paper-api</artifactId>
-                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <version>1.21.11-R0.1-SNAPSHOT</version>
                       <scope>provided</scope>
                   </dependency>
               </dependencies>
@@ -95,7 +95,15 @@ jobs:
           cat << 'EOF' > src/main/java/com/strudsen/homes/StrudsHomes.java
           package com.strudsen.homes;
 
+          import io.papermc.paper.dialog.Dialog;
+          import io.papermc.paper.registry.data.dialog.ActionButton;
+          import io.papermc.paper.registry.data.dialog.DialogBase;
+          import io.papermc.paper.registry.data.dialog.action.DialogAction;
+          import io.papermc.paper.registry.data.dialog.body.DialogBody;
+          import io.papermc.paper.registry.data.dialog.input.DialogInput;
+          import io.papermc.paper.registry.data.dialog.type.DialogType;
           import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.event.ClickCallback;
           import net.kyori.adventure.text.format.NamedTextColor;
           import net.kyori.adventure.text.format.TextDecoration;
           import org.bukkit.Bukkit;
@@ -115,17 +123,13 @@ jobs:
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
           import org.bukkit.event.inventory.InventoryClickEvent;
-          import org.bukkit.event.inventory.InventoryCloseEvent;
           import org.bukkit.event.inventory.InventoryDragEvent;
-          import org.bukkit.event.inventory.PrepareAnvilEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
           import org.bukkit.inventory.Inventory;
           import org.bukkit.inventory.InventoryHolder;
           import org.bukkit.inventory.ItemFlag;
           import org.bukkit.inventory.ItemStack;
-          import org.bukkit.inventory.MenuType;
           import org.bukkit.inventory.meta.ItemMeta;
-          import org.bukkit.inventory.view.AnvilView;
           import org.bukkit.permissions.PermissionAttachmentInfo;
           import org.bukkit.persistence.PersistentDataContainer;
           import org.bukkit.persistence.PersistentDataType;
@@ -148,16 +152,13 @@ jobs:
               private File file;
               private YamlConfiguration config;
               private final Map<UUID, List<HomeData>> playerHomes = new HashMap<>();
-              private final Map<UUID, AnvilSession> anvilSessions = new HashMap<>();
               private final Map<UUID, IconSearchState> iconSearchStates = new HashMap<>();
 
               private NamespacedKey actionKey;
               private NamespacedKey homeIdKey;
-              private NamespacedKey dummyAnvilKey;
 
-              private enum AnvilMode { SETHOME, RENAME, ICON_SEARCH }
+              private enum InputMode { SETHOME, RENAME, ICON_SEARCH }
 
-              private record AnvilSession(AnvilMode mode, UUID homeId, String latestText) {}
               private record IconSearchState(UUID homeId, String query) {}
 
               private static final class HomesHolder implements InventoryHolder {
@@ -173,7 +174,6 @@ jobs:
                   saveDefaultConfig();
                   this.actionKey = new NamespacedKey(this, "gui_action");
                   this.homeIdKey = new NamespacedKey(this, "home_id");
-                  this.dummyAnvilKey = new NamespacedKey(this, "anvil_dummy_item");
                   this.file = new File(getDataFolder(), "homes.yml");
                   loadAll();
 
@@ -184,7 +184,7 @@ jobs:
                       }
                   }
                   getServer().getPluginManager().registerEvents(this, this);
-                  getLogger().info("StrudsHomes v1.2.0 enabled! MEDIA (40), #1 BALTOP (80), and OWNER (100) active.");
+                  getLogger().info("StrudsHomes v1.2.1 enabled! Dialog text input active (Java & Bedrock friendly, zero item-drop exploits).");
               }
 
               @Override
@@ -251,7 +251,8 @@ jobs:
               }
 
               private boolean isBaltopFirst(UUID uuid) {
-                  Plugin eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
+                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
                   if (eco == null) return false;
 
                   try {
@@ -313,7 +314,7 @@ jobs:
 
                   if (cmd.equals("sethome")) {
                       if (args.length == 0) {
-                          openAnvilInput(player, AnvilMode.SETHOME, null, "Enter Home Name", "Base");
+                          openTextInputDialog(player, InputMode.SETHOME, null, "New Home Name", "Enter a name for your new home:", "Base");
                           return true;
                       }
                       String rawName = String.join(" ", args).trim();
@@ -599,143 +600,103 @@ jobs:
                   player.openInventory(inv);
               }
 
-              // ==================== NATIVE ANVIL TEXT INPUT (ZERO ITEM LEAK) ====================
+              // ==================== PAPER DIALOG TEXT INPUT (JAVA & BEDROCK FRIENDLY, ZERO ITEM EXPLOITS) ====================
 
-              private void openAnvilInput(Player player, AnvilMode mode, UUID homeId, String title, String initialText) {
-                  anvilSessions.put(player.getUniqueId(), new AnvilSession(mode, homeId, initialText));
+              private void openTextInputDialog(Player player, InputMode mode, UUID homeId, String title, String promptBody, String initialText) {
+                  player.closeInventory();
+                  Bukkit.getScheduler().runTask(this, () -> {
+                      if (!player.isOnline()) return;
 
-                  AnvilView view = MenuType.ANVIL.create(player, Component.text(title));
-                  ItemStack tag = new ItemStack(Material.NAME_TAG);
-                  ItemMeta meta = tag.getItemMeta();
-                  if (meta != null) {
-                      meta.displayName(Component.text(initialText, NamedTextColor.WHITE).decoration(TextDecoration.ITALIC, false));
-                      meta.lore(List.of(
-                              Component.text("Type in the box above, then", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
-                              Component.text("click the output item on the right!", NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false)
-                      ));
-                      meta.getPersistentDataContainer().set(dummyAnvilKey, PersistentDataType.BYTE, (byte) 1);
-                      tag.setItemMeta(meta);
-                  }
-                  view.setItem(0, tag);
-                  view.setRepairCost(0);
-                  player.openInventory(view);
-              }
+                      String confirmLabel = switch (mode) {
+                          case SETHOME -> "Create Home";
+                          case RENAME -> "Save Name";
+                          case ICON_SEARCH -> "Search";
+                      };
 
-              private void wipeAnvilSlots(AnvilView view) {
-                  view.setItem(0, null);
-                  view.setItem(1, null);
-                  view.setItem(2, null);
-              }
+                      ActionButton confirmBtn = ActionButton.create(
+                              Component.text(confirmLabel, NamedTextColor.GREEN),
+                              null,
+                              150,
+                              DialogAction.customClick((response, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      String raw = response.getText("home_input");
+                                      String finalInput = (raw == null) ? "" : raw.trim();
+                                      Bukkit.getScheduler().runTask(this, () -> {
+                                          if (!p.isOnline()) return;
+                                          switch (mode) {
+                                              case SETHOME -> createOrUpdateHomeAtPlayer(p, finalInput, true);
+                                              case RENAME -> {
+                                                  HomeData home = getHomeById(p.getUniqueId(), homeId);
+                                                  if (home == null) {
+                                                      openMainGUI(p, 0);
+                                                      return;
+                                                  }
+                                                  String clean = sanitizeName(finalInput);
+                                                  if (!clean.isEmpty()) {
+                                                      home.name = clean;
+                                                      saveAll();
+                                                      p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.5f);
+                                                      p.sendMessage(Component.text("Home renamed to ", NamedTextColor.GREEN)
+                                                              .append(Component.text(home.name, NamedTextColor.GOLD, TextDecoration.BOLD))
+                                                              .append(Component.text("!", NamedTextColor.GREEN)));
+                                                  }
+                                                  openEditGUI(p, home);
+                                              }
+                                              case ICON_SEARCH -> {
+                                                  HomeData home = getHomeById(p.getUniqueId(), homeId);
+                                                  if (home == null) {
+                                                      openMainGUI(p, 0);
+                                                      return;
+                                                  }
+                                                  openIconPickerGUI(p, home, 0, finalInput);
+                                              }
+                                          }
+                                      });
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-              private void scrubDummyAnvilItems(Player player) {
-                  Inventory inv = player.getInventory();
-                  for (int i = 0; i < inv.getSize(); i++) {
-                      ItemStack item = inv.getItem(i);
-                      if (isDummyAnvilItem(item)) {
-                          inv.setItem(i, null);
-                      }
-                  }
-                  if (isDummyAnvilItem(player.getItemOnCursor())) {
-                      player.setItemOnCursor(null);
-                  }
-              }
+                      ActionButton cancelBtn = ActionButton.create(
+                              Component.text("Back", NamedTextColor.RED),
+                              null,
+                              130,
+                              DialogAction.customClick((r, audience) -> {
+                                  if (audience instanceof Player p) {
+                                      Bukkit.getScheduler().runTask(this, () -> {
+                                          if (!p.isOnline()) return;
+                                          switch (mode) {
+                                              case SETHOME -> openMainGUI(p, 0);
+                                              case RENAME -> {
+                                                  HomeData home = getHomeById(p.getUniqueId(), homeId);
+                                                  if (home != null) openEditGUI(p, home);
+                                                  else openMainGUI(p, 0);
+                                              }
+                                              case ICON_SEARCH -> {
+                                                  HomeData home = getHomeById(p.getUniqueId(), homeId);
+                                                  if (home != null) openIconPickerGUI(p, home, 0, "");
+                                                  else openMainGUI(p, 0);
+                                              }
+                                          }
+                                      });
+                                  }
+                              }, ClickCallback.Options.builder().uses(1).build())
+                      );
 
-              private boolean isDummyAnvilItem(ItemStack item) {
-                  if (item == null || item.getType().isAir() || !item.hasItemMeta()) return false;
-                  return item.getItemMeta().getPersistentDataContainer().has(dummyAnvilKey, PersistentDataType.BYTE);
-              }
+                      Dialog dialog = Dialog.create(builder -> builder.empty()
+                              .base(DialogBase.builder(Component.text(title, NamedTextColor.WHITE))
+                                      .body(List.of(DialogBody.plainMessage(Component.text(promptBody, NamedTextColor.GRAY))))
+                                      .inputs(List.of(DialogInput.text("home_input", Component.text("Name")).initial(initialText == null ? "" : initialText).build()))
+                                      .build())
+                              .type(DialogType.confirmation(confirmBtn, cancelBtn))
+                      );
 
-              @EventHandler
-              public void onPrepareAnvil(PrepareAnvilEvent event) {
-                  if (!(event.getView().getPlayer() instanceof Player player)) return;
-                  AnvilSession session = anvilSessions.get(player.getUniqueId());
-                  if (session == null) return;
-
-                  AnvilView view = event.getView();
-                  view.setRepairCost(0);
-
-                  String typed = view.getRenameText();
-                  if (typed == null) typed = "";
-                  anvilSessions.put(player.getUniqueId(), new AnvilSession(session.mode, session.homeId, typed));
-
-                  String displayLabel = switch (session.mode) {
-                      case SETHOME -> typed.isBlank() ? "Type home name above..." : "Create Home: " + sanitizeName(typed);
-                      case RENAME -> typed.isBlank() ? "Type new name above..." : "Rename to: " + sanitizeName(typed);
-                      case ICON_SEARCH -> typed.isBlank() ? "Show All Icons" : "Search: \"" + typed.trim() + "\"";
-                  };
-
-                  Material resultMat = switch (session.mode) {
-                      case SETHOME -> Material.EMERALD_BLOCK;
-                      case RENAME -> Material.NAME_TAG;
-                      case ICON_SEARCH -> Material.OAK_SIGN;
-                  };
-
-                  ItemStack result = new ItemStack(resultMat);
-                  ItemMeta meta = result.getItemMeta();
-                  if (meta != null) {
-                      meta.displayName(Component.text(displayLabel, NamedTextColor.GREEN, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
-                      meta.lore(List.of(Component.text("Click to confirm!", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)));
-                      meta.getPersistentDataContainer().set(dummyAnvilKey, PersistentDataType.BYTE, (byte) 1);
-                      result.setItemMeta(meta);
-                  }
-                  event.setResult(result);
+                      player.showDialog(dialog);
+                  });
               }
 
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onInventoryClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
-
-                  if (event.getView() instanceof AnvilView anvilView && anvilSessions.containsKey(player.getUniqueId())) {
-                      event.setCancelled(true);
-                      player.setItemOnCursor(null);
-
-                      if (event.getRawSlot() != 2) return;
-
-                      AnvilSession session = anvilSessions.remove(player.getUniqueId());
-                      String typed = anvilView.getRenameText();
-                      if (typed == null || typed.isBlank()) typed = session.latestText;
-                      final String finalInput = (typed == null) ? "" : typed.trim();
-
-                      wipeAnvilSlots(anvilView);
-                      scrubDummyAnvilItems(player);
-
-                      player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.8f, 1.3f);
-                      Bukkit.getScheduler().runTask(this, () -> {
-                          scrubDummyAnvilItems(player);
-                          switch (session.mode) {
-                              case SETHOME -> {
-                                  player.closeInventory();
-                                  createOrUpdateHomeAtPlayer(player, finalInput, true);
-                              }
-                              case RENAME -> {
-                                  HomeData home = getHomeById(player.getUniqueId(), session.homeId);
-                                  if (home == null) {
-                                      openMainGUI(player, 0);
-                                      return;
-                                  }
-                                  String clean = sanitizeName(finalInput);
-                                  if (!clean.isEmpty()) {
-                                      home.name = clean;
-                                      saveAll();
-                                      player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.5f);
-                                      player.sendMessage(Component.text("Home renamed to ", NamedTextColor.GREEN)
-                                              .append(Component.text(home.name, NamedTextColor.GOLD, TextDecoration.BOLD))
-                                              .append(Component.text("!", NamedTextColor.GREEN)));
-                                  }
-                                  openEditGUI(player, home);
-                              }
-                              case ICON_SEARCH -> {
-                                  HomeData home = getHomeById(player.getUniqueId(), session.homeId);
-                                  if (home == null) {
-                                      openMainGUI(player, 0);
-                                      return;
-                                  }
-                                  openIconPickerGUI(player, home, 0, finalInput);
-                              }
-                          }
-                      });
-                      return;
-                  }
 
                   if (!(event.getInventory().getHolder() instanceof HomesHolder)) return;
                   event.setCancelled(true);
@@ -754,7 +715,7 @@ jobs:
                   player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
 
                   switch (action) {
-                      case "NEW_HOME" -> openAnvilInput(player, AnvilMode.SETHOME, null, "New Home Name", "Base");
+                      case "NEW_HOME" -> openTextInputDialog(player, InputMode.SETHOME, null, "New Home Name", "Enter a name for your new home:", "Base");
                       case "HOME_ITEM" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
                           if (home != null) openEditGUI(player, home);
@@ -765,7 +726,7 @@ jobs:
                       }
                       case "RENAME_HOME" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
-                          if (home != null) openAnvilInput(player, AnvilMode.RENAME, home.id, "Rename Home", home.name);
+                          if (home != null) openTextInputDialog(player, InputMode.RENAME, home.id, "Rename Home", "Enter a new name for '" + home.name + "':", home.name);
                       }
                       case "OPEN_ICON_PICKER" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
@@ -773,7 +734,7 @@ jobs:
                       }
                       case "SEARCH_ICONS" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
-                          if (home != null) openAnvilInput(player, AnvilMode.ICON_SEARCH, home.id, "Search Icons", "");
+                          if (home != null) openTextInputDialog(player, InputMode.ICON_SEARCH, home.id, "Search Icons", "Type an item name to filter icons (e.g. diamond, bed, sword):", "");
                       }
                       case "CLEAR_ICON_SEARCH" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
@@ -825,32 +786,14 @@ jobs:
 
               @EventHandler
               public void onInventoryDrag(InventoryDragEvent event) {
-                  if (event.getInventory().getHolder() instanceof HomesHolder || event.getView() instanceof AnvilView) {
-                      if (anvilSessions.containsKey(event.getWhoClicked().getUniqueId())
-                              || event.getInventory().getHolder() instanceof HomesHolder) {
-                          event.setCancelled(true);
-                      }
-                  }
-              }
-
-              @EventHandler(priority = EventPriority.HIGHEST)
-              public void onInventoryClose(InventoryCloseEvent event) {
-                  if (!(event.getPlayer() instanceof Player player)) return;
-                  UUID id = player.getUniqueId();
-                  if (event.getView() instanceof AnvilView anvilView) {
-                      anvilSessions.remove(id);
-                      wipeAnvilSlots(anvilView);
-                      scrubDummyAnvilItems(player);
-                      Bukkit.getScheduler().runTask(this, () -> scrubDummyAnvilItems(player));
+                  if (event.getInventory().getHolder() instanceof HomesHolder) {
+                      event.setCancelled(true);
                   }
               }
 
               @EventHandler
               public void onQuit(PlayerQuitEvent event) {
-                  UUID id = event.getPlayer().getUniqueId();
-                  anvilSessions.remove(id);
-                  iconSearchStates.remove(id);
-                  scrubDummyAnvilItems(event.getPlayer());
+                  iconSearchStates.remove(event.getPlayer().getUniqueId());
               }
 
               // ==================== HELPERS & EXISTING HOMES.YML PERSISTENCE ====================
@@ -1009,5 +952,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsHomes-1.2.0
-          path: target/StrudsHomes-1.2.0.jar
+          name: StrudsHomes-1.2.1
+          path: target/StrudsHomes-1.2.1.jar
