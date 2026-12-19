@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsHomes
-          version: 1.2.1
+          version: 1.2.2
           main: com.strudsen.homes.StrudsHomes
           api-version: '1.21'
           description: Geyser/Bedrock-compatible paginated Homes GUI with MEDIA (40), #1 BALTOP (80), and OWNER (100) limits
@@ -27,7 +27,7 @@ jobs:
           commands:
             home:
               description: Open your Homes GUI or teleport directly to a home
-              usage: /home [name]
+              usage: /home [name|player]
               aliases: [homes]
             sethome:
               description: Set a home at your current location
@@ -59,7 +59,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsHomes</artifactId>
-              <version>1.2.1</version>
+              <version>1.2.2</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -110,6 +110,7 @@ jobs:
           import org.bukkit.Location;
           import org.bukkit.Material;
           import org.bukkit.NamespacedKey;
+          import org.bukkit.OfflinePlayer;
           import org.bukkit.Sound;
           import org.bukkit.World;
           import org.bukkit.command.Command;
@@ -124,6 +125,7 @@ jobs:
           import org.bukkit.event.Listener;
           import org.bukkit.event.inventory.InventoryClickEvent;
           import org.bukkit.event.inventory.InventoryDragEvent;
+          import org.bukkit.event.player.PlayerJoinEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
           import org.bukkit.inventory.Inventory;
           import org.bukkit.inventory.InventoryHolder;
@@ -153,6 +155,7 @@ jobs:
               private YamlConfiguration config;
               private final Map<UUID, List<HomeData>> playerHomes = new HashMap<>();
               private final Map<UUID, IconSearchState> iconSearchStates = new HashMap<>();
+              private final Map<UUID, String> cachedPlayerNames = new HashMap<>();
 
               private NamespacedKey actionKey;
               private NamespacedKey homeIdKey;
@@ -160,11 +163,19 @@ jobs:
               private enum InputMode { SETHOME, RENAME, ICON_SEARCH }
 
               private record IconSearchState(UUID homeId, String query) {}
+              private record ResolvedTarget(UUID uuid, String name) {}
 
               private static final class HomesHolder implements InventoryHolder {
                   final int page;
+                  final UUID inspectTargetUuid;
+                  final String inspectTargetName;
                   Inventory inv;
-                  HomesHolder(int page) { this.page = page; }
+                  HomesHolder(int page) { this(page, null, null); }
+                  HomesHolder(int page, UUID inspectTargetUuid, String inspectTargetName) {
+                      this.page = page;
+                      this.inspectTargetUuid = inspectTargetUuid;
+                      this.inspectTargetName = inspectTargetName;
+                  }
                   @Override
                   public Inventory getInventory() { return inv; }
               }
@@ -176,6 +187,7 @@ jobs:
                   this.homeIdKey = new NamespacedKey(this, "home_id");
                   this.file = new File(getDataFolder(), "homes.yml");
                   loadAll();
+                  refreshNameCache();
 
                   for (String cmd : List.of("home", "sethome", "delhome")) {
                       if (getCommand(cmd) != null) {
@@ -184,7 +196,7 @@ jobs:
                       }
                   }
                   getServer().getPluginManager().registerEvents(this, this);
-                  getLogger().info("StrudsHomes v1.2.1 enabled! Dialog text input active (Java & Bedrock friendly, zero item-drop exploits).");
+                  getLogger().info("StrudsHomes v1.2.2 enabled! Dialog text input active (Java & Bedrock friendly, zero item-drop exploits).");
               }
 
               @Override
@@ -347,6 +359,24 @@ jobs:
                       return true;
                   }
 
+                  // OP-only: /home <player> [homeName] to view and instantly teleport to any player's homes
+                  if (player.isOp()) {
+                      ResolvedTarget targetPlayer = resolveTargetPlayer(args[0]);
+                      if (targetPlayer != null && !targetPlayer.uuid().equals(player.getUniqueId())) {
+                          if (args.length >= 2) {
+                              String desiredHome = String.join(" ", Arrays.copyOfRange(args, 1, args.length)).trim();
+                              HomeData targetHome = findHomeByName(targetPlayer.uuid(), desiredHome);
+                              if (targetHome != null) {
+                                  teleportAdminToHome(player, targetPlayer.name(), targetHome);
+                                  return true;
+                              }
+                              player.sendMessage(Component.text(targetPlayer.name() + " has no home named '" + desiredHome + "'. Opening their homes...", NamedTextColor.YELLOW));
+                          }
+                          openAdminInspectHomesGUI(player, targetPlayer.uuid(), targetPlayer.name(), 0);
+                          return true;
+                      }
+                  }
+
                   String targetName = String.join(" ", args).trim();
                   HomeData match = findHomeByName(player.getUniqueId(), targetName);
                   if (match == null) {
@@ -361,18 +391,54 @@ jobs:
 
               @Override
               public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
-                  if (!(sender instanceof Player player) || args.length != 1) return List.of();
+                  if (!(sender instanceof Player player)) return List.of();
                   String cmd = command.getName().toLowerCase(Locale.ROOT);
                   if (!cmd.equals("home") && !cmd.equals("delhome") && !cmd.equals("sethome")) return List.of();
 
-                  String prefix = args[0].toLowerCase(Locale.ROOT);
-                  List<String> out = new ArrayList<>();
-                  for (HomeData h : getHomes(player.getUniqueId())) {
-                      if (h.name.toLowerCase(Locale.ROOT).startsWith(prefix)) {
-                          out.add(h.name);
+                  if (args.length == 1) {
+                      String prefix = args[0].toLowerCase(Locale.ROOT);
+                      LinkedHashSet<String> out = new LinkedHashSet<>();
+                      for (HomeData h : getHomes(player.getUniqueId())) {
+                          if (h.name.toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                              out.add(h.name);
+                          }
+                      }
+                      // OP-only: tab-complete player names for /home <player>
+                      if (cmd.equals("home") && player.isOp()) {
+                          for (Player online : Bukkit.getOnlinePlayers()) {
+                              if (online.getUniqueId().equals(player.getUniqueId())) continue;
+                              if (online.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                                  out.add(online.getName());
+                              }
+                          }
+                          for (UUID id : playerHomes.keySet()) {
+                              if (id.equals(player.getUniqueId())) continue;
+                              String cached = getCachedName(id);
+                              if (cached != null && cached.toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                                  out.add(cached);
+                                  if (out.size() >= 40) break;
+                              }
+                          }
+                      }
+                      return new ArrayList<>(out);
+                  }
+
+                  // OP-only: tab-complete target player's home names on /home <player> <home>
+                  if (args.length == 2 && cmd.equals("home") && player.isOp()) {
+                      ResolvedTarget targetPlayer = resolveTargetPlayer(args[0]);
+                      if (targetPlayer != null && !targetPlayer.uuid().equals(player.getUniqueId())) {
+                          String prefix = args[1].toLowerCase(Locale.ROOT);
+                          List<String> out = new ArrayList<>();
+                          for (HomeData h : getHomes(targetPlayer.uuid())) {
+                              if (h.name.toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                                  out.add(h.name);
+                              }
+                          }
+                          return out;
                       }
                   }
-                  return out;
+
+                  return List.of();
               }
 
               private void createOrUpdateHomeAtPlayer(Player player, String rawName, boolean openManageAfter) {
@@ -481,6 +547,63 @@ jobs:
                   }
 
                   player.openInventory(inv);
+              }
+
+              // ==================== OP-ONLY PLAYER HOMES INSPECTOR GUI (NO COORDS) ====================
+
+              private void openAdminInspectHomesGUI(Player admin, UUID targetUuid, String targetName, int page) {
+                  if (!admin.isOp()) return;
+
+                  List<HomeData> homes = getHomes(targetUuid);
+                  int maxPages = Math.max(1, (int) Math.ceil((double) Math.max(homes.size(), 1) / HOMES_PER_PAGE));
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  String title = (maxPages > 1)
+                          ? targetName + "'s Homes (" + homes.size() + ") [" + (safePage + 1) + "/" + maxPages + "]"
+                          : targetName + "'s Homes (" + homes.size() + ")";
+
+                  HomesHolder holder = new HomesHolder(safePage, targetUuid, targetName);
+                  Inventory inv = Bukkit.createInventory(holder, 54, Component.text(title));
+                  holder.inv = inv;
+
+                  ItemStack filler = createItem(Material.GRAY_STAINED_GLASS_PANE, " ", List.of(), null, null);
+                  for (int i = 45; i < 54; i++) inv.setItem(i, filler);
+
+                  if (homes.isEmpty()) {
+                      inv.setItem(22, createItem(Material.BARRIER, "No Homes Set",
+                              List.of(Component.text(targetName + " does not have any saved homes.", NamedTextColor.RED)),
+                              "NONE", null));
+                  } else {
+                      int start = safePage * HOMES_PER_PAGE;
+                      int end = Math.min(start + HOMES_PER_PAGE, homes.size());
+                      for (int i = start; i < end; i++) {
+                          HomeData home = homes.get(i);
+                          List<Component> lore = List.of(
+                                  Component.text("World: ", NamedTextColor.GRAY).append(Component.text(home.worldName, NamedTextColor.WHITE)),
+                                  Component.empty(),
+                                  Component.text("Click to teleport immediately (OP)", NamedTextColor.GREEN)
+                          );
+                          inv.setItem(i - start, createItem(home.icon, home.name, lore, "OP_TELEPORT_HOME", home.id.toString()));
+                      }
+                  }
+
+                  if (safePage > 0) {
+                      inv.setItem(45, createItem(Material.ARROW, "Previous Page",
+                              List.of(Component.text("Page " + safePage + " of " + maxPages, NamedTextColor.GRAY)),
+                              "OP_HOMES_PAGE_" + (safePage - 1), null));
+                  }
+
+                  inv.setItem(49, createItem(Material.ARROW, "Back to Your Homes",
+                          List.of(Component.text("Viewing " + targetName + "'s homes (OP)", NamedTextColor.GRAY)),
+                          "BACK_MAIN", null));
+
+                  if (safePage < maxPages - 1) {
+                      inv.setItem(53, createItem(Material.ARROW, "Next Page",
+                              List.of(Component.text("Page " + (safePage + 2) + " of " + maxPages, NamedTextColor.GRAY)),
+                              "OP_HOMES_PAGE_" + (safePage + 1), null));
+                  }
+
+                  admin.openInventory(inv);
               }
 
               // ==================== HOME ACTION MENU ====================
@@ -698,7 +821,7 @@ jobs:
               public void onInventoryClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
 
-                  if (!(event.getInventory().getHolder() instanceof HomesHolder)) return;
+                  if (!(event.getInventory().getHolder() instanceof HomesHolder holder)) return;
                   event.setCancelled(true);
                   if (event.getClickedInventory() == null || event.getClickedInventory().equals(player.getInventory())) return;
 
@@ -764,13 +887,32 @@ jobs:
                           }
                           openMainGUI(player, 0);
                       }
+                      case "OP_TELEPORT_HOME" -> {
+                          if (!player.isOp() || holder.inspectTargetUuid == null) {
+                              player.closeInventory();
+                              return;
+                          }
+                          HomeData home = getHomeById(holder.inspectTargetUuid, homeId);
+                          if (home != null) {
+                              teleportAdminToHome(player, holder.inspectTargetName, home);
+                          } else {
+                              openAdminInspectHomesGUI(player, holder.inspectTargetUuid, holder.inspectTargetName, holder.page);
+                          }
+                      }
                       case "BACK_MAIN" -> openMainGUI(player, 0);
                       case "OPEN_EDIT" -> {
                           HomeData home = getHomeById(player.getUniqueId(), homeId);
                           if (home != null) openEditGUI(player, home);
                       }
                       default -> {
-                          if (action.startsWith("HOMES_PAGE_")) {
+                          if (action.startsWith("OP_HOMES_PAGE_")) {
+                              if (!player.isOp() || holder.inspectTargetUuid == null) {
+                                  player.closeInventory();
+                                  return;
+                              }
+                              int page = Integer.parseInt(action.substring("OP_HOMES_PAGE_".length()));
+                              openAdminInspectHomesGUI(player, holder.inspectTargetUuid, holder.inspectTargetName, page);
+                          } else if (action.startsWith("HOMES_PAGE_")) {
                               int page = Integer.parseInt(action.substring("HOMES_PAGE_".length()));
                               openMainGUI(player, page);
                           } else if (action.startsWith("ICON_PAGE_") && homeId != null) {
@@ -792,11 +934,103 @@ jobs:
               }
 
               @EventHandler
+              public void onJoin(PlayerJoinEvent event) {
+                  cachedPlayerNames.put(event.getPlayer().getUniqueId(), event.getPlayer().getName());
+              }
+
+              @EventHandler
               public void onQuit(PlayerQuitEvent event) {
                   iconSearchStates.remove(event.getPlayer().getUniqueId());
               }
 
               // ==================== HELPERS & EXISTING HOMES.YML PERSISTENCE ====================
+
+              private void refreshNameCache() {
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      cachedPlayerNames.put(p.getUniqueId(), p.getName());
+                  }
+                  for (UUID id : playerHomes.keySet()) {
+                      OfflinePlayer op = Bukkit.getOfflinePlayer(id);
+                      if (op.getName() != null && !op.getName().isBlank()) {
+                          cachedPlayerNames.put(id, op.getName());
+                      }
+                  }
+              }
+
+              private String getCachedName(UUID uuid) {
+                  String cached = cachedPlayerNames.get(uuid);
+                  if (cached != null && !cached.isBlank()) return cached;
+                  Player online = Bukkit.getPlayer(uuid);
+                  if (online != null) {
+                      cachedPlayerNames.put(uuid, online.getName());
+                      return online.getName();
+                  }
+                  OfflinePlayer op = Bukkit.getOfflinePlayer(uuid);
+                  if (op.getName() != null && !op.getName().isBlank()) {
+                      cachedPlayerNames.put(uuid, op.getName());
+                      return op.getName();
+                  }
+                  return null;
+              }
+
+              private ResolvedTarget resolveTargetPlayer(String rawInput) {
+                  if (rawInput == null || rawInput.isBlank()) return null;
+                  String q = rawInput.trim();
+
+                  // 1. Online exact or case-insensitive match (plus Bedrock '.' prefix fallback)
+                  Player exactOnline = Bukkit.getPlayerExact(q);
+                  if (exactOnline != null) {
+                      cachedPlayerNames.put(exactOnline.getUniqueId(), exactOnline.getName());
+                      return new ResolvedTarget(exactOnline.getUniqueId(), exactOnline.getName());
+                  }
+                  for (Player online : Bukkit.getOnlinePlayers()) {
+                      if (online.getName().equalsIgnoreCase(q) || online.getName().equalsIgnoreCase("." + q)) {
+                          cachedPlayerNames.put(online.getUniqueId(), online.getName());
+                          return new ResolvedTarget(online.getUniqueId(), online.getName());
+                      }
+                  }
+
+                  // 2. Cached players who have homes saved in homes.yml
+                  for (UUID id : playerHomes.keySet()) {
+                      String name = getCachedName(id);
+                      if (name != null && (name.equalsIgnoreCase(q) || name.equalsIgnoreCase("." + q))) {
+                          return new ResolvedTarget(id, name);
+                      }
+                  }
+
+                  // 3. Paper cached offline player lookup (only real players who have joined before)
+                  for (String candidate : List.of(q, "." + q)) {
+                      OfflinePlayer cached = Bukkit.getOfflinePlayerIfCached(candidate);
+                      if (cached != null && (cached.hasPlayedBefore() || cached.isOnline() || playerHomes.containsKey(cached.getUniqueId()))) {
+                          String name = cached.getName() != null ? cached.getName() : candidate;
+                          cachedPlayerNames.put(cached.getUniqueId(), name);
+                          return new ResolvedTarget(cached.getUniqueId(), name);
+                      }
+                  }
+
+                  return null;
+              }
+
+              private void teleportAdminToHome(Player admin, String targetName, HomeData home) {
+                  if (!admin.isOp()) return;
+                  admin.closeInventory();
+                  World world = Bukkit.getWorld(home.worldName);
+                  if (world == null) {
+                      admin.sendMessage(Component.text("That home's world is not loaded!", NamedTextColor.RED));
+                      return;
+                  }
+                  // Direct async plugin teleport: bypasses warmup and combat checks, never displays coordinates
+                  Location loc = new Location(world, home.x, home.y, home.z, home.yaw, home.pitch);
+                  admin.teleportAsync(loc).thenAccept(success -> {
+                      if (success) {
+                          admin.playSound(loc, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
+                          admin.sendMessage(Component.text("Teleported to ", NamedTextColor.GREEN)
+                                  .append(Component.text(targetName + "'s ", NamedTextColor.AQUA))
+                                  .append(Component.text(home.name, NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text(" home!", NamedTextColor.GREEN)));
+                      }
+                  });
+              }
 
               private void teleportPlayer(Player player, HomeData home) {
                   player.closeInventory();
@@ -952,5 +1186,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsHomes-1.2.1
-          path: target/StrudsHomes-1.2.1.jar
+          name: StrudsHomes-1.2.2
+          path: target/StrudsHomes-1.2.2.jar
